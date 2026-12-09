@@ -16,6 +16,15 @@ CATALOG = {
  '2990': ('DRV8838',1,0,11,1.7,1.8,5.95),
  '2961': ('MAX14870',1,4.5,36,1.7,2.5,11.94),
 }
+# Manufacturer page reference as of 2026-12-09; no inventory claim.
+TIERS = {
+ '2135': [(1,6.95),(5,6.39),(25,5.88),(100,5.41)],
+ '2130': [(1,10.95),(5,10.07),(25,9.27),(100,8.53)],
+ '713': [(1,4.95),(5,4.55),(25,4.19),(100,3.85)],
+ '2990': [(1,5.95),(5,5.47),(25,5.04),(100,4.63)],
+ '2961': [(1,11.94),(5,10.98),(25,10.11),(100,9.30)],
+}
+THERMAL = {'2990':'Typical VIN=5 V, VCC=5 V, 100% duty, room temperature','2135':'Typical VIN=5 V, VCC=5 V, 100% duty, room temperature','2130':'Typical 100% duty, room temperature','2961':'Typical VIN=12 V, 100% duty, room temperature','713':'Confirm board thermal and peak conditions; 4.5 V recommended minimum'}
 LOCK = threading.RLock()
 CACHE = {}
 LAST_REQUEST = 0.0
@@ -32,13 +41,17 @@ def utc_now():
 
 
 def snapshot(pid):
+    motors={'1101':(310,0.1,1.6,1.7),'2367':(220,0.07,0.67,0.94)}
+    if pid in motors:
+        rpm,i0,stall,t=motors[pid]
+        return {'status':'snapshot','part_number':pid,'name':'100:1 Micro Metal Gearmotor '+('HP' if pid=='1101' else 'MP')+' 6V','rated_voltage_v':6,'no_load_output_rpm':rpm,'no_load_current_a':i0,'theoretical_stall_current_a':stall,'theoretical_stall_torque_kgf_cm':t,'gear_ratio':100,'snapshot_date':'2026-12-09','source_url':f'{BASE}/product/{pid}/specs','price_usd':None,'stock':None,'warning':'Stall extrapolation is not continuous operation rating. Verify motor and gearbox limits.'}
     if pid not in CATALOG:
         return {'status':'unavailable','part_number':pid,'source_url':f'{BASE}/product/{pid}/specs','price_usd':None,'stock':None}
     name,ch,lo,hi,cont,peak,price = CATALOG[pid]
     return {'status':'snapshot','part_number':pid,'name':name,'channels':ch,
             'voltage_min_v':lo,'voltage_max_v':hi,'continuous_a_per_channel':cont,
             'peak_a_per_channel':peak,'snapshot_unit_price_usd':price,
-            'snapshot_date':'2026-12-09','price_usd':None,'stock':None,
+            'snapshot_date':'2026-12-09','snapshot_price_tiers_usd':[{'minimum_quantity':n,'unit_price_usd':v} for n,v in TIERS[pid]],'thermal_condition':THERMAL[pid],'price_usd':None,'stock':None,
             'source_url':f'{BASE}/product/{pid}/specs',
             'warning':'Historical reference only. Not live price or inventory. Peak duration and thermal conditions require separate verification.'}
 
@@ -133,9 +146,11 @@ def quote(pid,quantity):
     result=lookup(pid)
     eligible=[p for p in result.get('price_tiers_usd',[]) if p['minimum_quantity']<=quantity]
     unit=max(eligible,key=lambda x:x['minimum_quantity'])['unit_price_usd'] if eligible else None
+    snap=[t for t in result.get('snapshot_price_tiers_usd',[]) if t['minimum_quantity']<=quantity]
+    snapunit=max(snap,key=lambda t:t['minimum_quantity'])['unit_price_usd'] if snap else None
     return {'part_number':pid,'quantity':quantity,'status':result['status'],'unit_price_usd':unit,
             'subtotal_usd':str(Decimal(str(unit))*quantity) if unit is not None else None,
-            'snapshot_unit_price_usd':result.get('snapshot_unit_price_usd'), 'source_url':result['source_url'],
+            'snapshot_unit_price_usd':snapunit,'snapshot_subtotal_usd':str(Decimal(str(snapunit))*quantity) if snapunit is not None else None,'snapshot_date':result.get('snapshot_date'), 'source_url':result['source_url'],
             'retrieved_at_utc':result.get('retrieved_at_utc'),'stock':None,'warning':'No order placed; excludes shipping and tax. Snapshot price is not a current quote.'}
 
 
@@ -147,5 +162,6 @@ def search_drivers(voltage_v,continuous_a,peak_a,motor_count):
         if lo<=voltage_v<=hi and continuous_a<=cont and peak_a<=peak:
             row=snapshot(pid); row['boards_needed']=math.ceil(motor_count/ch)
             row['current_screen']='within_continuous_rating' if peak_a<=cont else 'peak_duration_unverified'
+            tier=max((t for t in TIERS[pid] if t[0]<=row['boards_needed']),key=lambda t:t[0]); row['snapshot_order_unit_price_usd']=tier[1]; row['snapshot_subtotal_usd']=str(Decimal(str(tier[1]))*row['boards_needed'])
             out.append(row)
     return {'status':'catalog_screening_only','candidates':out,'warning':'Curated five-board catalog, not full-market search. Confirm real thermal conditions, motor rating and peak duration before purchase.'}
