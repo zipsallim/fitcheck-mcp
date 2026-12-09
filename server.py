@@ -1,4 +1,5 @@
 import os
+import json
 import math
 import re
 import hashlib
@@ -120,19 +121,21 @@ def _call(provider, key, query, domains, n):
     return out
 
 @mcp.tool()
-def search_web_parts(category: Category, voltage_v: float = 0, current_a: float = 0, rpm: float = 0, diameter_mm: float = 0, torque_nm: float = 0, length_mm: float = 0, width_mm: float = 0, pitch_mm: float = 0, purpose: Purpose = 'discovery', mode: Mode = 'auto', max_results: int = 8, public_part_number: str = '', public_model_confirmed: bool = False) -> dict:
-    """Search approved manufacturer/distributor domains for previously unregistered parts. Use public generic technical requirements only, never private project values or user identifiers. Auto uses one provider if sufficient results; compare seeks two successful providers. Search hits are not verified specifications, prices, stock, or PDF contents. Only if user confirms a public manufacturer model may public_part_number be supplied; never supply a private drawing ID or serial number. No arbitrary URL, checkout, or uploaded file is transmitted."""
+def search_web_parts(category: Category, voltage_v: float = 0, current_a: float = 0, rpm: float = 0, diameter_mm: float = 0, torque_nm: float = 0, length_mm: float = 0, width_mm: float = 0, pitch_mm: float = 0, purpose: Purpose = 'discovery', mode: Mode = 'auto', max_results: int = 8, public_part_number: str = '', public_model_confirmed: bool = False, inner_diameter_mm: float = 0, outer_diameter_mm: float = 0, bearing_width_mm: float = 0) -> dict:
+    """Search approved manufacturer/distributor domains for previously unregistered parts. For bearings use inner_diameter_mm, outer_diameter_mm and bearing_width_mm separately; do not substitute generic diameter for all three. Use public generic technical requirements only, never private project values or user identifiers. Auto uses one provider if sufficient results; compare seeks two successful providers. Search hits are not verified specifications, prices, stock, or PDF contents. Only if user confirms a public manufacturer model may public_part_number be supplied; never supply a private drawing ID or serial number. No arbitrary URL, checkout, or uploaded file is transmitted."""
     if os.getenv('FITCHECK_WEB_ENABLED') != '1':
         return {'status':'web_search_disabled'}
     if category not in Category.__args__ or purpose not in Purpose.__args__ or mode not in Mode.__args__:
         return {'status':'invalid_input'}
-    fields = [(voltage_v,'V'),(current_a,'A'),(rpm,'rpm'),(diameter_mm,'mm diameter'),(torque_nm,'Nm'),(length_mm,'mm length'),(width_mm,'mm width'),(pitch_mm,'mm pitch')]
+    fields = [(voltage_v,'V'),(current_a,'A'),(rpm,'rpm'),(diameter_mm,'mm diameter'),(torque_nm,'Nm'),(length_mm,'mm length'),(width_mm,'mm width'),(pitch_mm,'mm pitch'),(inner_diameter_mm,'mm inner diameter'),(outer_diameter_mm,'mm outer diameter'),(bearing_width_mm,'mm bearing width')]
     if any(not math.isfinite(v) or v < 0 or v > 100000 for v,_ in fields):
         return {'status':'invalid_input'}
     if not 1 <= max_results <= 10:
         return {'status':'invalid_input'}
     if public_part_number and (not public_model_confirmed or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}',public_part_number) or not any(c.isdigit() for c in public_part_number)):
         return {'status':'invalid_public_model','warning':'Only a confirmed public manufacturer part number, not a serial or private identifier.'}
+    if inner_diameter_mm and outer_diameter_mm and inner_diameter_mm >= outer_diameter_mm:
+        return {'status':'invalid_input','reason':'inner diameter must be smaller than outer diameter'}
     query = category.replace('_',' ') + ''.join(f' {v:g}{unit}' for v,unit in fields if v)
     query += {'discovery':' product specifications','specifications':' manufacturer technical specifications','price':' product unit price stock','datasheet':' manufacturer datasheet PDF'}[purpose]
     if public_part_number:
@@ -258,8 +261,7 @@ def _int(data,k,lo=0,hi=1000000):
 def _out(status,rule,**values):
     return {'status':status,'rule':rule,'values':{k:str(v) if isinstance(v,Decimal) else v for k,v in values.items()},'warning':'Numerical screening only; conditions, evidence and physical safety require separate review.'}
 
-@mcp.tool()
-def verify_engineering(operation: Operation, data: dict) -> dict:
+def _verify_engineering(operation: Operation, data: dict) -> dict:
     """Deterministic numerical screening, no network. Units mm, A, V, rpm, USD or one consistent currency. Required fields: bolt_stack L_min,S_max,e; clearance H_min,H_max,S_min,S_max,C_req_min,C_req_max; gear_ratio rpm_in,ratio; driver_current required_cont,required_peak,rated_cont,rated_peak; purchase needed,owned,pack_size,min_packs,unit_price_per_pack (optional budget,shipping,tax); bearing_life C,P,rpm,kind(ball/roller); power_supply voltage_min,voltage_max,driver_min,driver_max. No evidence or safety certification is implied. Missing values are errors, not zero."""
     if not isinstance(data,dict) or len(data)>20:
         return {'status':'invalid_input'}
@@ -310,6 +312,44 @@ def verify_engineering(operation: Operation, data: dict) -> dict:
         return {'status':'invalid_operation'}
     except (KeyError,ValueError,TypeError,InvalidOperation,ArithmeticError):
         return {'status':'invalid_or_missing_input','operation':operation}
+
+
+_REQUIRED = {
+    'bolt_stack': ('L_min','S_max','e'),
+    'clearance': ('H_min','H_max','S_min','S_max','C_req_min','C_req_max'),
+    'gear_ratio': ('rpm_in','ratio'),
+    'driver_current': ('required_cont','required_peak','rated_cont','rated_peak'),
+    'purchase': ('needed','owned','pack_size','min_packs','unit_price_per_pack'),
+    'bearing_life': ('C','P','rpm','kind'),
+    'power_supply': ('voltage_min','voltage_max','driver_min','driver_max'),
+}
+_OPTIONAL = {'gear_ratio': ('torque_in_nm','efficiency'), 'purchase': ('budget','shipping','tax')}
+
+@mcp.tool()
+def verify_engineering(operation: Operation, data_json: str) -> dict:
+    """Numerical checks, no network. data_json MUST be a JSON object encoded as a string, with exact case-sensitive keys. Example bolt_stack: {"L_min":25,"S_max":26.3,"e":1}. Example bearing_life: {"C":3000,"P":1000,"rpm":1000,"kind":"ball"}. Use nominal values only if identified as nominal, not worst-case. Required keys: bolt_stack L_min,S_max,e; clearance H_min,H_max,S_min,S_max,C_req_min,C_req_max; gear_ratio rpm_in,ratio (optional torque_in_nm,efficiency); driver_current required_cont,required_peak,rated_cont,rated_peak; purchase needed,owned,pack_size,min_packs,unit_price_per_pack (optional budget,shipping,tax); bearing_life C,P,rpm,kind (ball or roller); power_supply voltage_min,voltage_max,driver_min,driver_max. Units mm,A,V,rpm, consistent currency. Never assume missing values. Pass is numerical only."""
+    if operation not in _REQUIRED:
+        return {'status':'invalid_operation'}
+    required = _REQUIRED[operation]
+    if not isinstance(data_json,str) or len(data_json)>4096:
+        return {'status':'invalid_or_missing_input','operation':operation,'reason':'data_json must be a JSON string','required_fields':list(required)}
+    try:
+        data = json.loads(data_json)
+    except (ValueError, TypeError, RecursionError):
+        return {'status':'invalid_or_missing_input','operation':operation,'reason':'invalid JSON string','required_fields':list(required)}
+    if not isinstance(data,dict) or len(data)>20:
+        return {'status':'invalid_or_missing_input','operation':operation,'reason':'JSON must contain a single object of at most 20 fields','required_fields':list(required)}
+    missing = [k for k in required if k not in data or data[k] is None]
+    if missing:
+        return {'status':'invalid_or_missing_input','operation':operation,'reason':'missing required fields','missing_fields':missing,'required_fields':list(required)}
+    if set(data)-set(required)-set(_OPTIONAL.get(operation,())):
+        return {'status':'invalid_or_missing_input','operation':operation,'reason':'unknown field; use exact keys','required_fields':list(required),'optional_fields':list(_OPTIONAL.get(operation,()))}
+    if operation=='gear_ratio' and (('torque_in_nm' in data) != ('efficiency' in data)):
+        return {'status':'invalid_or_missing_input','operation':operation,'reason':'torque_in_nm and efficiency must be supplied together'}
+    result = _verify_engineering(operation,data)
+    if result.get('status')=='invalid_or_missing_input':
+        result.update(reason='invalid value, unit, range or field type',required_fields=list(required))
+    return result
 
 if __name__=='__main__':
     mcp.run(transport='streamable-http')
