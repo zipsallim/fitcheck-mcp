@@ -19,8 +19,8 @@ class SearchV033Tests(unittest.TestCase):
             r=s.search_web_parts('geared_motor',manufacturer='tamiya',public_part_number='72005',public_model_confirmed=True,purpose='specifications',voltage_v=4.5)
             self.assertEqual(m.call_count,1); self.assertEqual(r['results'][0]['domain_group'],'tamiya.com'); self.assertNotIn('4.5',r['query']); self.assertIn('elapsed_ms',r)
     def test_diversity(self):
-        a=[{'url':f'https://www.devicemart.co.kr/goods/view?no={n}','title':'M3 bolt'} for n in (11,12,13)]
-        b=[{'url':'https://www.icbanq.com/P12345','title':'M3 bolt'}]
+        a=[{'url':f'https://www.devicemart.co.kr/goods/view?no={n}','title':'M3x35 bolt'} for n in (11,12,13)]
+        b=[{'url':'https://www.icbanq.com/P12345','title':'M3x35 bolt'}]
         with patch.dict(os.environ,ENV),patch.object(s.httpx,'post',side_effect=[response(a),response(b)]) as m:
             r=s.search_web_parts('bolt',market='kr',diameter_mm=3,length_mm=35,purpose='price'); self.assertEqual(m.call_count,2); self.assertEqual(len({x['domain_group'] for x in r['results']}),2)
     def test_single_exact_seller_early_stop(self):
