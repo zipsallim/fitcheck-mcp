@@ -843,5 +843,466 @@ def verify_engineering(operation: Operation, data_json: str) -> dict:
     logging.getLogger('fitcheck').warning('verify operation=%s status=%s execution_id=%s elapsed_ms=%s',operation,result.get('status'),result['execution_id'],result['elapsed_ms'])
     return result
 
+# v0.3.7: deterministic domestic procurement orchestration. Public search only.
+from concurrent.futures import ThreadPoolExecutor
+import unicodedata
+
+_P37_FIELDS = {'id','category','needed','owned','diameter_mm','length_mm','width_mm','pitch_mm','bolt_head','inner_diameter_mm','outer_diameter_mm','bearing_width_mm','bearing_seal','voltage_v','rpm','rpm_min','rpm_max','public_part_number','public_model_confirmed','manufacturer','unit_price_max'}
+_P37_NUM = {'diameter_mm','length_mm','width_mm','pitch_mm','inner_diameter_mm','outer_diameter_mm','bearing_width_mm','voltage_v','rpm','rpm_min','rpm_max','unit_price_max'}
+_P37_ROUTES = {'bolt':('devicemart','boltkorea','misumi','eleparts'), 'nut':('devicemart','boltkorea','misumi','eleparts'), 'washer':('devicemart','boltkorea','misumi','eleparts'), 'bearing':('ebearing','icbanq','devicemart','misumi')}
+_P37_MARKETS = tuple(d for ds in KR_MARKETPLACES.values() for d in ds)
+
+def _p37_norm(s):
+    return unicodedata.normalize('NFKC',str(s)).replace('−','-').replace('–','-')
+
+def _p37_validate(raw):
+    if not isinstance(raw,dict) or set(raw)-{'items','budget','shopping_scope'}: raise ValueError('request keys')
+    rows=raw['items']; scope=raw.get('shopping_scope','mixed')
+    if not isinstance(rows,list) or not 1<=len(rows)<=4 or scope not in ShoppingScope.__args__: raise ValueError('1..4 items; valid scope')
+    if raw.get('budget') is not None: _num(raw,'budget',0,1e9)
+    ids=set(); items=[]
+    for x in rows:
+        if not isinstance(x,dict) or set(x)-_P37_FIELDS: raise ValueError('item keys')
+        k=x['id']; cat=x['category']
+        if not isinstance(k,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,16}',k) or k in ids or cat not in Category.__args__: raise ValueError('id/category')
+        ids.add(k); n=_int(x,'needed',1,100000); owned=_int(x,'owned',0,100000) if 'owned' in x else 0
+        y=dict(x); y.update(needed=n,owned=owned,owned_assumed='owned' not in x,missing=max(0,n-owned))
+        for f in _P37_NUM:
+            if f in x: y[f]=float(_num(x,f,0,100000 if f!='unit_price_max' else 1e9))
+        if x.get('bolt_head','unspecified') not in BoltHead.__args__ or x.get('bearing_seal','unspecified') not in BearingSeal.__args__ or x.get('manufacturer','unspecified') not in Manufacturer.__args__: raise ValueError('enum')
+        if cat!='bolt' and 'bolt_head' in x or cat!='bearing' and 'bearing_seal' in x: raise ValueError('category field')
+        model=x.get('public_part_number','')
+        if 'public_model_confirmed' in x and not isinstance(x['public_model_confirmed'],bool): raise ValueError('model flag')
+        if model and (x.get('public_model_confirmed') is not True or not isinstance(model,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}',model) or not any(c.isdigit() for c in model)): raise ValueError('public model only')
+        if x.get('inner_diameter_mm',0) and x.get('outer_diameter_mm',0) and y['inner_diameter_mm']>=y['outer_diameter_mm']: raise ValueError('bearing dimensions')
+        if y.get('rpm_min') and y.get('rpm_max') and y['rpm_min']>y['rpm_max']: raise ValueError('rpm range')
+        items.append(y)
+    return items,scope,raw.get('budget')
+
+def _p37_queries(x):
+    c=x['category']; d=x.get('diameter_mm',0); l=x.get('length_mm',0); w=x.get('width_mm',0); model=x.get('public_part_number',''); brand=x.get('manufacturer','unspecified')
+    if c=='bolt' and d and l:
+        h={'socket':'육각렌치볼트 유두머리','button':'둥근머리 렌치볼트','countersunk':'접시머리 렌치볼트','hex':'육각볼트'}.get(x.get('bolt_head'),'볼트')
+        return f'M{d:g} x {l:g}mm '+('육각렌치볼트' if x.get('bolt_head')=='socket' else h)+' 가격',f'M{d:g}-{l:g} {h} 낱개',f'M{d:g}×{l:g} {h}'
+    if c=='nut' and d: return f'M{d:g} 육각너트 가격',f'M{d:g} 너트 낱개',f'M{d:g} 육각 너트 묶음'
+    if c=='washer' and d:
+        t=f' {w:g}mm 두께' if w else ''
+        return f'M{d:g} 평와셔{t}',f'M{d:g} 평와샤 {w:g}T' if w else f'M{d:g} 평와샤',f'내경 {d:g}mm 두께 {w:g}mm 와셔' if w else f'M{d:g} 와셔'
+    if c=='bearing':
+        dims=tuple(x.get(k,0) for k in ('inner_diameter_mm','outer_diameter_mm','bearing_width_mm')); base=_BEARING_SIZE_MODELS.get(dims,''); seal=x.get('bearing_seal','unspecified')
+        if model and not base: base=re.match(r'\d+',model)[0] if re.fullmatch(r'\d{3,5}-?2RS',model,re.I) else ''; seal='double_rubber' if base else seal
+        if model: base_model=model
+        else: base_model=base+{'double_rubber':'-2RS','double_metal':'ZZ'}.get(seal,'') if base else ''
+        dim='x'.join(f'{v:g}' for v in dims) if all(dims) else ''
+        term={'double_rubber':'양쪽 고무 씰','double_metal':'금속 실드','open':'개방형'}.get(seal,'')
+        q=f'{base_model} {dim} 볼베어링 {term}'.strip(); alt=f'{base}DDU OR {base}LLU OR {base}-2RSH 베어링' if base and seal=='double_rubber' else q
+        return q+' 가격',q,alt
+    if model: return (f'{"" if brand=="unspecified" else brand} {model} 가격'.strip(),f'{model} 구매',f'{model} {KR_TERMS.get(c,c)}')
+    q=KR_TERMS.get(c,c.replace('_',' ')); q+=''.join(f' {x[k]:g}{u}' for k,u in [('voltage_v','V'),('rpm','rpm'),('diameter_mm','mm'),('length_mm','mm'),('width_mm','mm')] if x.get(k))
+    if x.get('rpm_min') and x.get('rpm_max'): q+=f' {x["rpm_min"]:g}~{x["rpm_max"]:g}rpm'
+    return q+' 가격',q+' 구매',q
+
+def _p37_product(url):
+    # Existing allowlist for extraction, plus reject catalogs/search/category URLs as offers.
+    try:
+        u0=urlsplit(url); host0=u0.hostname or ''; pairs=parse_qsl(u0.query,keep_blank_values=True); keep=[]
+        for k,v in pairs:
+            if k.lower().startswith('utm_') or k.lower() in ('gclid','fbclid'):continue
+            if host0 in ('item.gmarket.co.kr','mitem.gmarket.co.kr') and k.lower()=='goodscode':k='goodscode'
+            if host0=='itempage3.auction.co.kr' and k.lower()=='itemno':k='itemno'
+            keep.append((k,v))
+        # Only canonicalize explicit known keys; original invalid encoding remains invalid.
+        if len(keep)!=len(dict(keep)):return None
+        if any('%' in k or '%' in v or '+' in k or '+' in v for k,v in keep):return None
+        cleaned=urlunsplit((u0.scheme,u0.netloc,u0.path,urlencode(keep),'')) if pairs else url
+    except (ValueError,TypeError):return None
+    safe=_public_extract_url(cleaned)
+    if not safe or len(safe)>320: return None
+    u=urlsplit(safe); host=u.hostname or ''; p=u.path.lower()
+    if host in ('prod.danawa.com','search.shopping.naver.com') or re.search(r'/(catalog|category|search|list|stores|shoplist)(/|$)',p) or p in ('','/'): return None
+    if host.endswith('devicemart.co.kr') and not (p=='/goods/view' and u.query.startswith('no=') or re.fullmatch(r'/goods/view/\d+/?',p)): return None
+    if host.endswith('icbanq.com') and not re.search(r'/p\d+/?$',p): return None
+    if host.endswith('misumi-ec.com') and not re.fullmatch(r'/vona2/detail/\d+/?',p): return None
+    return safe
+
+def _p37_match(x,title,text=''):
+    """Retrieval classification, not safety certification. Never promote a mixed variant title."""
+    title=_p37_norm(title); text=_p37_norm(text); c=x['category']; d=x.get('diameter_mm',0); l=x.get('length_mm',0); w=x.get('width_mm',0)
+    model=x.get('public_part_number','')
+    if model and not (c=='bearing' and x.get('manufacturer','unspecified')=='unspecified' and re.fullmatch(r'\d{3,5}-?2RS',model,re.I)) and not re.search(r'(?<![A-Za-z0-9])'+re.escape(model)+r'(?![A-Za-z0-9])',title,re.I): return 'unconfirmed'
+    if c=='bolt' and d and l:
+        size=r'(?i)(?<![A-Za-z0-9])M\s*'+re.escape(f'{d:g}')+r'\s*[-x×*]\s*L?\s*'+re.escape(f'{l:g}')+r'(?![\d.])'
+        if x.get('bolt_head')=='socket' and re.search(r'무두|접시머리|둥근머리|세트스크류|set.?screw|countersunk|button.head',title,re.I): return 'excluded'
+        if not re.search(size,title+' '+text): return 'unconfirmed'
+        h=x.get('bolt_head','unspecified'); p={'socket':r'육각\s*렌치|유두\s*(?:머리|렌치)|렌치볼트|socket.head|DIN\s*912|ISO\s*4762','button':r'둥근머리|button.head','countersunk':r'접시머리|countersunk','hex':r'육각볼트|hex.head'}.get(h,r'볼트|bolt|screw')
+        if not re.search(p,title+' '+text,re.I): return 'unconfirmed'
+        return 'title_match' if re.search(size,title) and re.search(p,title,re.I) else 'text_match'
+    if c=='nut' and d:
+        if re.search(r'사각|정사각|square.nut|나비|wing.nut',title,re.I): return 'excluded'
+        if re.search(r'나일론|nylon|DIN\s*985|인서트|로크너트',title,re.I): return 'variant_review'
+        m=r'(?i)(?<![A-Za-z0-9])M\s*'+re.escape(f'{d:g}')+r'(?![\d.])'
+        if re.search(m,title) and re.search(r'너트|nut',title,re.I): return 'title_match'
+        return 'text_match' if re.search(m,text) and re.search(r'너트|nut',title,re.I) else 'unconfirmed'
+    if c=='washer' and d:
+        if re.search(r'스프링|spring.washer|톱니|치형',title,re.I): return 'variant_review'
+        a=r'(?<![\d.])'+re.escape(f'{d:g}')+r'(?![\d.])'; b=r'(?<![\d.])'+re.escape(f'{w:g}')+r'(?![\d.])' if w else ''
+        # Explicit inner diameter, not nominal M3. A triple is interpreted only in washer text.
+        triple=a+r'\s*[x×*]\s*\d+(?:\.\d+)?\s*[x×*]\s*'+b if w else r'(?!)'
+        both=lambda s: bool(re.search(r'와[셔샤]|washer',title,re.I) and (re.search(triple,s,re.I) or (re.search(r'(?:내경|ID)\s*[:=]?\s*'+a,s,re.I) and (not w or re.search(r'(?:두께|thickness)\s*[:=]?\s*'+b,s,re.I)))))
+        if both(title): return 'title_match'
+        if both(title+' '+text): return 'text_match'
+        if re.search(r'(?i)(?<![\w])M\s*'+re.escape(f'{d:g}')+r'(?![\d.])',title) and re.search(r'와[셔샤]|washer',title,re.I): return 'variant_review'
+        return 'unconfirmed'
+    if c=='bearing':
+        dims=tuple(x.get(k,0) for k in ('inner_diameter_mm','outer_diameter_mm','bearing_width_mm')); base=_BEARING_SIZE_MODELS.get(dims,''); seal=x.get('bearing_seal','unspecified')
+        if model:
+            if not base: base=re.match(r'\d+',model)[0] if re.match(r'\d+',model) else ''
+            if seal=='unspecified' and re.search(r'2RS(?:H|1)?$',model,re.I): seal='double_rubber'
+        rubber=r'(?i)(?:\d{3,5}[- ]?(?:2RS(?:1|H)?|DDU|LLU)|양쪽\s*고무|double\s+rubber)'; metal=r'(?i)(?:\d{3,5}[- ]?(?:ZZ|2Z)|금속\s*실드)'
+        if seal=='double_rubber' and re.search(metal,title): return 'variant_review' if re.search(rubber,title) else 'excluded'
+        if seal=='double_metal' and re.search(rubber,title): return 'variant_review' if re.search(metal,title) else 'excluded'
+        if re.search(r'세라믹|ceramic',title,re.I): return 'variant_review'
+        if all(dims):
+            row={'title':title,'content':text}; return _bearing_hint(row,*dims,seal,base)
+        if model and base and seal=='double_rubber' and re.search(r'(?i)(?<![A-Za-z0-9])'+re.escape(base)+r'[ -]?(?:2RS(?:1|H)?|DDU|LLU)(?![A-Za-z0-9])',title): return 'title_match'
+        if model and re.search(re.escape(model),title,re.I): return 'title_match'
+        return 'unconfirmed'
+    if model: return 'title_match'
+    hint=_spec_hint({'title':title,'content':text},c,d,l,w,x.get('bolt_head','unspecified'),x.get('voltage_v',0),x.get('rpm',0),x.get('rpm_min',0),x.get('rpm_max',0))
+    return 'unconfirmed' if hint=='not_requested' else hint
+
+def _p37_search(query,domains,prefer):
+    attempts=[]
+    for p in (prefer,'exa' if prefer=='tavily' else 'tavily'):
+        if os.getenv('FITCHECK_'+p.upper()+'_ENABLED')!='1' or not os.getenv(KEYS[p],'').strip(): continue
+        if not _reserve(p): attempts.append(p+':cap'); continue
+        try:
+            rows=_call(p,os.getenv(KEYS[p]).strip(),query,domains,6)
+            attempts.append(p+':ok:'+str(len(rows))); return rows,attempts
+        except httpx.HTTPStatusError as e: attempts.append(p+':http_'+str(e.response.status_code))
+        except (httpx.HTTPError,ValueError,TypeError,AttributeError,KeyError): attempts.append(p+':error')
+    return [],attempts
+
+# Price parser: only explicit labels from same extracted page. Never turn arbitrary numbers,
+# snippets, a minimum option price, stock badges, or shipping thresholds into unit prices.
+def _p37_terms(x,row,detail):
+    raw=detail.get('text',''); text=_p37_norm(raw); title=row['title']; host=urlsplit(row['url']).hostname or ''
+    seller=_domain_group(row['url'],KR_DOMAINS); market=seller in _P37_MARKETS
+    title_match=_p37_match(x,title); match=_p37_match(x,title,text)
+    # Numeric specification in snippets is a lead; exact title or explicit extracted row required.
+    spec_ok=match in ('title_match','text_match') and title_match not in ('excluded','variant_review')
+    option_widget=bool(re.search(r'옵션\s*선택|상품\s*선택',text[:2000],re.I))
+    variant=bool(re.search(r'옵션\s*(?:별|에 따라)|옵션\s*선택\s*필수|최저\s*(?:가|판매가)|가격\s*범위|\d[\d,]*\s*원\s*[~～]|\bfrom\s+₩',text[:2000],re.I))
+    # A public SKU, exact title and exact detail header are essential for binding price.
+    header=text[:1800]; detail_lines=[line.strip(' #|*') for line in header.splitlines() if 3<len(line.strip())<320]; matched_line=next((line for line in detail_lines if _p37_match(x,line)=='title_match'),None)
+    title_single=not re.search(r'\bM\d+(?:\.\d+)?\s*[~～]|\bM\d+\s*[/,]\s*M\d+|\bM\d+(?:\.\d+)?\s*[-x×*]\s*\d+(?:\.\d+)?\s*[/~,]\s*(?:M\d+|\d+)|\d+종|옵션별|혼합',title,re.I)
+    if x['category']=='bolt':
+        sizes={(float(a),float(b)) for a,b in re.findall(r'(?i)\bM\s*(\d+(?:\.\d+)?)\s*[-x×*]\s*(\d+(?:\.\d+)?)',title)}
+        if len(sizes)>1:title_single=False
+    bound=spec_ok and title_match=='title_match' and bool(matched_line) and title_single and not variant
+    # An explicitly requested brand is not satisfied by an unrelated listing.
+    brand=x.get('manufacturer','unspecified')
+    if brand!='unspecified' and not re.search(re.escape(brand)+'|'+re.escape(KR_BRANDS.get(brand,brand)),title+' '+header,re.I): bound=False
+    # Tier tables deliberately not inferred from unrelated rows. Explicit VAT-inclusive price only.
+    evidence={'spec':matched_line[:100]} if matched_line else {}; terms={'spec':match,'price':None,'pack':None,'min_packs':None,'min_units':None,'shipping':None,'stock':None,'free_threshold':None,'extra_shipping':None,'vat':None,'price_basis':None,'tiers':[],'shipping_group':None,'threshold_verified':False}
+    def get(pattern, key, *, flags=re.I):
+        ms=list(re.finditer(pattern,text,flags)); vals={m.group(1).replace(',','') for m in ms if 1<=len(m.group(1).replace(',',''))<=10}
+        if len(vals)!=1:return None
+        m=next(m for m in ms if m.group(1).replace(',','') in vals); evidence[key]=m.group(0)[:120]; return int(next(iter(vals)))
+    # Explicit quantity units (not dimensions); don't infer from product title or purchase widget.
+    terms['pack']=get(r'(?:판매\s*단위|포장\s*단위|포장\s*수량|입수)\s*[:：]?\s*(\d[\d,]*)\s*(?:개|EA|pcs)\b','pack')
+    if terms['pack'] is None and re.search(r'(?:판매\s*단위|포장\s*단위)\s*[:：]?\s*(?:낱개|1\s*EA)\b',text,re.I): terms['pack']=1; evidence['pack']='판매 단위 낱개/1 EA (explicit)'
+    # MOQ explicitly in pack units only, or count when one unit per pack.
+    terms['min_packs']=get(r'(?:최소\s*(?:주문|구매)\s*(?:수량|단위)?|MOQ)\s*[:：]?\s*(\d[\d,]*)\s*(?:팩|pack|묶음)\b','moq')
+    terms['min_units']=get(r'(?:최소\s*(?:주문|구매)\s*(?:수량|단위)?|MOQ)\s*[:：]?\s*(\d[\d,]*)\s*(?:개|EA|pcs)\b','moq_units')
+    if terms['min_packs'] is None and terms['pack'] and terms['min_units'] is not None: terms['min_packs']=(terms['min_units']+terms['pack']-1)//terms['pack']
+    if bound:
+        # Price immediately followed by tax status, or tax status followed by a labeled amount.
+        # Require price context on the same line; never use a shipping amount as product price.
+        price_lines=[line for line in text.splitlines() if re.search(r'판매가|단가|상품\s*가격|판매\s*가격|VAT|부가세',line,re.I) and not re.search(r'배송비|택배비|무료배송|shipping',line,re.I)]
+        def price_value(label,key):
+            found=[]
+            for line in price_lines:
+                for pattern in (r'([\d,]+)\s*원\s*\(?\s*(?:VAT|부가세|부가가치세)\s*'+label, r'(?:VAT|부가세|부가가치세)\s*'+label+r'\s*[:：]\s*([\d,]+)\s*원', r'(?:VAT|부가세|부가가치세)\s*'+label+r'\s+([\d,]+)\s*원'):
+                    for m in re.finditer(pattern,line,re.I): found.append((int(m[1].replace(',','')),m[0]))
+            if len({v for v,_ in found})==1:
+                evidence[key]=found[0][1];return found[0][0]
+            return None
+        price=price_value('포함','price')
+        if price is not None and price>0: terms.update(price=price,vat='included',price_basis='displayed_sale_price')
+        else:
+            net=price_value('별도','net')
+            if net is not None and net>0: terms.update(price=float(Decimal(net)*Decimal('1.1')),vat='calculated_10pct',price_basis='explicit_net_price')
+        # Explicit contiguous quantity bands only. No option/range price inference.
+        # Tax basis must be on the table header or each band, and quantity unit is pieces.
+        if terms['pack'] in (None,1):
+            for block in re.finditer(r'(?:수량별\s*(?:단가|가격)|수량\s*할인|구간\s*단가)[^\n]{0,90}(?:VAT|부가세)\s*(포함|별도)[^\n]*\n((?:(?:[^\n]{0,120}\n?)){1,5})',text,re.I):
+                vals=[]
+                for line in block[2].splitlines():
+                    m=re.fullmatch(r'\s*[|* -]*([\d,]+)\s*(?:~|-)\s*([\d,]+)\s*개\s*[|: ]+([\d,]+)\s*원\s*[| ]*',line)
+                    n=re.fullmatch(r'\s*[|* -]*([\d,]+)\s*개\s*이상\s*[|: ]+([\d,]+)\s*원\s*[| ]*',line)
+                    if m: lo,hi,pr=(int(v.replace(',','')) for v in m.groups())
+                    elif n: lo,pr=(int(v.replace(',','')) for v in n.groups());hi=None
+                    else:continue
+                    vals.append([lo,hi,float(Decimal(pr)*(Decimal('1.1') if block[1]=='별도' else Decimal(1)))])
+                if len(vals)>=2 and vals[0][0]==1 and vals[-1][1] is None and all(v[0]>0 and v[2]>0 and (v[1] is None or v[1]>=v[0]) for v in vals) and all(a[1] is not None and a[1]+1==b[0] for a,b in zip(vals,vals[1:])):
+                    terms['tiers']=vals;terms['price']=vals[0][2];terms['price_basis']='explicit_quantity_table';terms['vat']='included' if block[1]=='포함' else 'calculated_10pct';evidence['tiers']=block[0][:230];break
+        if terms['price'] is None:
+            listed=get(r'(?:판매가|판매\s*가격|상품\s*가격)\s*[:：|]?\s*([\d,]+)\s*원','listed')
+            if listed is not None and listed>0: terms.update(price=listed,vat='unknown',price_basis='displayed_tax_unknown')
+        # Actual specialist site layouts may put label, amount and tax on separate lines.
+        # These adapters parse labels, never a fixed SKU or fixed amount.
+        if seller=='devicemart.co.kr':
+            m=re.search(r'판매가\s*\(\s*VAT\s*별도\s*/\s*포함\s*\)\s*([\d,]+)\s*원\s*\(\s*([\d,]+)\s*원\s*\)',text,re.I)
+            if m:
+                net,gross=(int(v.replace(',','')) for v in m.groups())
+                if net>0 and abs(Decimal(gross)-Decimal(net)*Decimal('1.1'))<=1:
+                    terms.update(price=gross,vat='included',price_basis='displayed_sale_price');evidence['price']=m[0][:100]
+        if seller=='icbanq.com':
+            m=re.search(r'소비자가\s*([\d,]+)\s*원\s*\(\s*vat\s*포함\s*\)\s*([\d,]+)\s*원',text,re.I)
+            if m:
+                net,gross=(int(v.replace(',','')) for v in m.groups())
+                if net>0 and abs(Decimal(gross)-Decimal(net)*Decimal('1.1'))<=1:
+                    terms.update(price=gross,vat='included',price_basis='displayed_sale_price');evidence['price']=m[0][:100]
+                    # A tier table can inherit net tax basis only if its first row matches the displayed net price.
+                    tab=re.search(r'수량별\s*단가[^\n]*\n((?:[^\n]*\n?){1,5})',text,re.I)
+                    vals=[]
+                    if tab:
+                        for line in tab[1].splitlines():
+                            line=re.sub(r'\[Input\]|\|',' ',line,flags=re.I).strip(' *-')
+                            a=re.fullmatch(r'([\d,]+)\s*(?:~|-)\s*([\d,]+)\s*개\s+([\d,]+)\s*원',line)
+                            b=re.fullmatch(r'([\d,]+)\s*개\s*이상\s*~?\s+([\d,]+)\s*원',line)
+                            if a:lo,hi,pr=(int(v.replace(',','')) for v in a.groups())
+                            elif b:lo,pr=(int(v.replace(',','')) for v in b.groups());hi=None
+                            else:continue
+                            vals.append([lo,hi,pr])
+                    if len(vals)>=2 and vals[0][0]==1 and vals[0][2]==net and vals[-1][1] is None and all(v[0]>0 and v[2]>0 and (v[1] is None or v[1]>=v[0]) for v in vals) and all(a[1] is not None and a[1]+1==b[0] for a,b in zip(vals,vals[1:])):
+                        terms['tiers']=[[lo,hi,float(Decimal(pr)*Decimal('1.1'))] for lo,hi,pr in vals];terms['price']=terms['tiers'][0][2];terms['price_basis']='explicit_quantity_table';terms['vat']='calculated_10pct';evidence['tiers']='quantity table: '+str(vals)[:160]+' (net basis cross-check)'
+        terms['shipping']=get(r'(?<!추가)(?<!추가 )배송비\s*[:：|]?\s*([\d,]+)\s*원','shipping')
+        terms['extra_shipping']=get(r'추가\s*배송비\s*[:：]?\s*([\d,]+)\s*원','extra_shipping')
+        terms['stock']=get(r'(?:구매\s*가능\s*수량|재고\s*수량)\s*[:：]?\s*([\d,]+)\s*개','stock')
+        terms['free_threshold']=get(r'([\d,]+)\s*원\s*이상\s*무료\s*배송','free_threshold')
+        if seller=='devicemart.co.kr':
+            dm=re.search(r'유료배송\s*[:：]?[^\n]{0,80}?([\d,]+)\s*원\s*\(\s*VAT\s*포함\s*\)',text,re.I)
+            if dm:terms['shipping']=int(dm[1].replace(',',''));evidence['shipping']=dm[0][:120]
+            fm=re.search(r'무료배송\s*[:：]?[^\n]{0,100}?배송비를?\s*제외[^\n]{0,50}?([\d,]+)\s*원\s*\(\s*VAT\s*포함\s*\)\s*이상',text,re.I)
+            if fm:terms['free_threshold']=int(fm[1].replace(',',''));terms['threshold_verified']=True;evidence['free_threshold']=fm[0][:130]
+            if terms['extra_shipping'] is None:
+                em=re.search(r'(?:제주|도서산간)[^\n]{0,100}?([\d,]+)\s*원\s*추가\s*(?:운임|배송비)',text,re.I)
+                if em:terms['extra_shipping']=int(em[1].replace(',',''));evidence['extra_shipping']=em[0][:100]
+        # Same-seller combined shipping requires affirmative scope wording, not just a domain.
+        if not market and re.search(r'(?:동일\s*(?:판매처|판매자|주문)|한\s*주문)[^\n]{0,45}(?:묶음\s*배송|배송비\s*(?:1회|한\s*번)|합배송)',text,re.I):
+            terms['shipping_group']=seller; evidence['group']='same-seller combined-shipping wording present'
+        if terms['free_threshold'] is not None and re.search(r'(?:상품\s*금액|상품\s*합계|상품\s*구매금액)[^\n]{0,45}(?:VAT|부가세)\s*포함[^\n]{0,45}'+format(terms['free_threshold'],',')+r'\s*원\s*이상\s*무료\s*배송',text,re.I):
+            terms['threshold_verified']=True
+        if terms['shipping'] is not None and re.search(r'배송비[^\n]{0,35}(?:VAT|부가세)\s*별도',text,re.I):
+            terms['shipping']=float(Decimal(terms['shipping'])*Decimal('1.1'));evidence['shipping_vat']='배송비 VAT 별도; 10% 환산'
+        if re.search(r'품절|재고\s*없음|out of stock',header,re.I): terms['stock']=0; evidence['stock']='out-of-stock wording present'
+    # Disallow automatic confirmed plan when price scope/tiers/shipping terms are ambiguous.
+    flags=[]
+    if not spec_ok or not bound: flags.append('option_or_spec_unconfirmed')
+    if market: flags.append('marketplace_seller_option_checkout_unconfirmed')
+    if option_widget: flags.append('option_widget_review')
+    if x.get('pitch_mm'): flags.append('thread_pitch_review')
+    if x['category'] not in ('bolt','nut','washer','bearing'): flags.append('technical_rating_review')
+    if detail.get('truncated'): flags.append('source_truncated')
+    if terms['price'] is None: flags.append('price_unconfirmed')
+    if not terms['pack']: flags.append('pack_unconfirmed')
+    if not terms['min_packs']: flags.append('moq_unconfirmed')
+    if terms['stock'] is None: flags.append('stock_unconfirmed')
+    if terms['shipping'] is None: flags.append('shipping_unconfirmed')
+    if terms['extra_shipping'] is not None or re.search(r'도서\s*산간|지역별|제주|추가\s*배송',text): flags.append('regional_shipping_unconfirmed')
+    if re.search(r'수량별|수량\s*할인|구간\s*가격|가격\s*구간|quantity.discount',text,re.I) and not terms['tiers']: flags.append('tier_price_unconfirmed')
+    if terms['tiers'] and terms['pack'] is None: flags.append('tier_pack_assumed_one')
+    if terms['vat']=='calculated_10pct': flags.append('vat_rounding_unconfirmed')
+    if terms['vat']=='unknown': flags.append('vat_unconfirmed')
+    # Shipping aggregation, threshold basis and tax cannot be inferred from generic labels.
+    if terms['shipping'] is not None and not re.search(r'(?:배송비|유료배송)[^\n]{0,100}(?:VAT|부가세)\s*포함',text,re.I): flags.append('shipping_vat_unconfirmed')
+    if terms['free_threshold'] is not None and not terms['threshold_verified']: flags.append('free_shipping_scope_unconfirmed')
+    if terms['pack'] and terms['pack']>1 and not re.search(r'(?:팩|묶음|포장)\s*(?:당|가격|단가)|(?:판매가|단가)[^\n]{0,70}(?:팩|묶음)\s*당',text,re.I): flags.append('pack_price_basis_unconfirmed')
+    # An automatic parser cannot independently attest live availability or option identity.
+    # Explicit text qualifies a review scenario only, not authenticated checkout.
+    excerpt=' | '.join(str(evidence[k]) for k in ('spec','price','net','listed','tiers','shipping','stock','pack','moq','moq_units','free_threshold','extra_shipping','shipping_vat','group') if k in evidence)[:400]
+    return terms,flags,excerpt
+
+def _p37_worker(x,scope):
+    out={'id':x['id'],'needed':x['needed'],'owned':x['owned'],'owned_assumed':x['owned_assumed'],'missing':x['missing'],'candidates':[],'searches':[],'details':[]}
+    if not x['missing']:return out
+    queries=_p37_queries(x); routes=_P37_ROUTES.get(x['category'],KR_ELECTRONIC_SELLERS if x['category'] not in MECH_CATS else ('misumi','devicemart','eleparts'))
+    # Search a targeted specialist first; compare marketplace independently; broad fallback only when needed.
+    first=tuple(KR_SELLERS[routes[0]]); rest=tuple(dict.fromkeys(d for k in routes[1:] for d in KR_SELLERS[k])) or first
+    paths=[]
+    if scope!='marketplace': paths.append((queries[0],first,'tavily','targeted_specialist'))
+    if scope!='specialist': paths.append((queries[1],_P37_MARKETS,'exa','marketplace'))
+    if scope!='marketplace': paths.append((queries[2],rest,'exa','other_specialists'))
+    else: paths.append((queries[2],_P37_MARKETS,'tavily','marketplace_retry'))
+    pool={}
+    for q,domains,p,route in paths:
+        rows,attempts=_p37_search(q,domains,p); out['searches'].append({'route':route,'attempts':attempts,'hits':len(rows)})
+        for r in rows:
+            url=_p37_product(r['url']); hint=_p37_match(x,r['title'],r.get('content',''))
+            if not url or hint=='excluded':continue
+            r=dict(r,url=url,hint=hint,search_retrieved_at_utc=datetime.now(timezone.utc).isoformat()); ident=_source_identity(url)
+            score={'title_match':4,'text_match':3,'variant_review':1,'unconfirmed':0}.get(hint,0)
+            if ident not in pool or score>pool[ident][0]:pool[ident]=(score,r)
+    ranked=sorted(pool.values(),key=lambda p:(-p[0],0 if _domain_group(p[1]['url'],_P37_MARKETS) not in _P37_MARKETS else 1))
+    # Two initial relevant pages per item; one exact fallback if no usable price.
+    chosen=[]
+    if ranked:
+        chosen.append(ranked[0]); seller=_domain_group(ranked[0][1]['url'],KR_DOMAINS)
+        second=next((z for z in ranked[1:] if z[0]>=3 and scope=='mixed' and ((_domain_group(z[1]['url'],_P37_MARKETS) in _P37_MARKETS) != (_domain_group(ranked[0][1]['url'],_P37_MARKETS) in _P37_MARKETS))),None)
+        if second is None:second=next((z for z in ranked[1:] if z[0]>=3 and _domain_group(z[1]['url'],KR_DOMAINS)!=seller),None)
+        if second is None:second=next((z for z in ranked[1:] if z[0]>=3),None)
+        if second:chosen.append(second)
+    spare=next((z for z in ranked if z not in chosen and z[0]>=3),None)
+    if spare:chosen.append(spare)
+    for index,(score,r) in enumerate(chosen):
+        if index>=2 and any(c['terms'].get('price') is not None and 'option_or_spec_unconfirmed' not in c['missing_conditions'] for c in out['candidates']):break
+        sid=_remember_source(r['url'],r['title']); detail={}
+        if sid and score>=1:
+            try:detail=_read_source_evidence(sid,purpose='commerce')
+            except Exception as exc:detail={'status':'source_unavailable','attempts':[{'provider':'internal','status':type(exc).__name__}]}
+        status=detail.get('status','search_result_unverified'); out['details'].append({'status':status,'attempts':[(a.get('provider','?')+':'+a.get('status','?')) for a in detail.get('attempts',[])]})
+        terms,flags,excerpt=_p37_terms(x,r,detail)
+        if not excerpt: excerpt=r.get('content','')[:120]
+        out['candidates'].append({'source_id':sid,'url':r['url'],'title':r['title'][:130],'seller':_domain_group(r['url'],KR_DOMAINS),'status':status,'provider':detail.get('provider',r.get('provider')),'retrieved_at_utc':detail.get('retrieved_at_utc') or r.get('search_retrieved_at_utc'),'terms':terms,'missing_conditions':flags,'excerpt':excerpt})
+    return out
+
+def _p37_scenario(items,budget):
+    # Conditional scenarios, not authenticated checkout. Unknown costs never zero.
+    # Keep exact documented quote separate from hypothetical pack/MOQ/tax/shipping assumptions.
+    unresolved=[]; choices=[]
+    for item in items:
+        if not item['missing']:continue
+        good=[]
+        for c in item['candidates']:
+            t=c['terms']; n=item['missing']; price=t.get('price')
+            if price is None or t['spec'] not in ('title_match','text_match') or 'option_or_spec_unconfirmed' in c['missing_conditions'] or t.get('stock')==0:continue
+            pack=t.get('pack') or 1; moq=t.get('min_packs') or (max(1,(t['min_units']+pack-1)//pack) if t.get('min_units') is not None else 1)
+            if pack<1 or moq<1:continue
+            base=max(moq,(n+pack-1)//pack)
+            tiers=t.get('tiers') or [[1,None,price]]
+            quantities={base}|{lo for lo,hi,pr in tiers if lo>base}
+            if t.get('threshold_verified') and t.get('free_threshold') and t.get('shipping') is not None and t.get('vat')=='included':
+                for lo,hi,pr in tiers:
+                    q=max(base,lo,int((Decimal(t['free_threshold'])/Decimal(str(pr))).to_integral_value(rounding=ROUND_CEILING)))
+                    if q<=100000 and (hi is None or q<=hi):quantities.add(q)
+            for count in sorted(quantities):
+                units=count*pack
+                if t.get('stock') is not None and units>t['stock']:continue
+                band=next((r for r in tiers if r[0]<=count and (r[1] is None or count<=r[1])),None)
+                if not band:continue
+                assumptions=list(c['missing_conditions'])
+                if t.get('pack') is None:assumptions.append('assume_display_price_per_one_unit')
+                if t.get('min_packs') is None and t.get('min_units') is None:assumptions.append('assume_no_additional_moq')
+                if 'pack_price_basis_unconfirmed' in assumptions:assumptions.append('assume_display_price_per_pack')
+                per=Decimal(str(band[2]))
+                if t.get('vat')=='unknown': per*=Decimal('1.1'); assumptions.append('assume_display_price_excludes_10pct_vat')
+                if item.get('unit_price_max') is not None and per/pack>Decimal(str(item['unit_price_max'])):continue
+                shipping=t.get('shipping'); subtotal=per*count
+                good.append({'item_id':item['id'],'source_id':c['source_id'],'packs':count,'units':units,'subtotal':str(subtotal),'shipping':shipping,'assumptions':assumptions,'tier_min':band[0],'shipping_group':t.get('shipping_group') or ('separate:'+str(c['source_id'])),'free_threshold':t.get('free_threshold') if t.get('threshold_verified') else None})
+        if good:choices.append(good)
+        else:unresolved.append(item['id'])
+    if not choices:
+        if not unresolved:return {'status':'no_purchase_required','selected':[],'unresolved_items':[],'item_subtotal':'0','total':'0','confirmed_total':'0'}
+        return {'status':'no_priced_scenario','unresolved_items':unresolved,'total':None,'confirmed_total':None}
+    best_any=None;best_exact=None
+    def key(z):return (z[1],z[0],sum(c['units'] for c in z[2]))
+    for combo in itertools.product(*choices):
+        sub=sum(Decimal(z['subtotal']) for z in combo); ship=None
+        if all(z['shipping'] is not None for z in combo):
+            by_group={}
+            for z in combo:by_group.setdefault(z['shipping_group'],[]).append(z)
+            ship=Decimal(0)
+            for group,zz in by_group.items():
+                fees={Decimal(str(z['shipping'])) for z in zz}; thresholds={z['free_threshold'] for z in zz}
+                group_sub=sum(Decimal(z['subtotal']) for z in zz)
+                if len(fees)==1 and len(thresholds)==1:
+                    threshold=next(iter(thresholds)); ship+=Decimal(0) if threshold is not None and group_sub>=Decimal(str(threshold)) else next(iter(fees))
+                else:
+                    # Conflicting policies: never combine; compute per-row known shipping instead.
+                    ship+=sum(Decimal(0) if z['free_threshold'] is not None and Decimal(z['subtotal'])>=Decimal(str(z['free_threshold'])) else Decimal(str(z['shipping'])) for z in zz)
+        total=sub+ship if ship is not None and not unresolved else None
+        z=(sub+ship if ship is not None else sub,ship is None,list(combo),sub,ship,total)
+        if best_any is None or key(z)<key(best_any):best_any=z
+        if total is not None and all(not c['assumptions'] for c in z[2]) and (best_exact is None or key(z)<key(best_exact)):best_exact=z
+    # Prefer documented quote over a less expensive but unverified estimate.
+    _,_,selected,sub,ship,total=best_exact or best_any
+    return {'status':'documented_quote_candidate' if best_exact else 'conditional_partial' if unresolved or total is None else 'conditional_complete','selected':selected,'unresolved_items':unresolved,'item_subtotal':str(sub),'shipping_estimate':str(ship) if ship is not None else None,'total':str(total) if total is not None else None,'budget_margin':str(Decimal(str(budget))-total) if total is not None and budget is not None else None,'confirmed_total':None,'warning':'Estimate pending Opus review. Combined/free shipping only with explicit matching policy. Otherwise separate fees. Unknown costs not zero; not a market-wide optimum.'}
+
+# Compact column encoding prevents platform response truncation from dropping URLs and IDs.
+_P37_COLUMNS=['source_id','url','title','seller','retrieval_status','provider','retrieved_at_utc','spec_hint','displayed_or_vat_price','vat','price_basis','pack_size','min_packs','min_units','stock_units','shipping','regional_extra','free_threshold','tiers','shipping_group','threshold_verified','missing_conditions','normalized_excerpt']
+_P37_FLAGS=['option_or_spec_unconfirmed','marketplace_seller_option_checkout_unconfirmed','source_truncated','price_unconfirmed','pack_unconfirmed','moq_unconfirmed','stock_unconfirmed','shipping_unconfirmed','regional_shipping_unconfirmed','tier_price_unconfirmed','tier_pack_assumed_one','vat_rounding_unconfirmed','vat_unconfirmed','shipping_vat_unconfirmed','free_shipping_scope_unconfirmed','pack_price_basis_unconfirmed','assume_display_price_per_one_unit','assume_no_additional_moq','assume_display_price_per_pack','assume_display_price_excludes_10pct_vat','option_widget_review','thread_pitch_review','technical_rating_review']
+
+def _p37_compact(rows,scenario):
+    selected={r['source_id'] for r in scenario.get('selected',[])}
+    encoded=[]
+    for row in rows:
+        cs=[]
+        for c in row['candidates']:
+            t=c['terms']; cs.append([c['source_id'],c['url'],c['title'],c['seller'],c['status'],c['provider'],c['retrieved_at_utc'],t['spec'],t['price'],t['vat'],t['price_basis'],t['pack'],t['min_packs'],t['min_units'],t['stock'],t['shipping'],t['extra_shipping'],t['free_threshold'],t['tiers'],t['shipping_group'],t['threshold_verified'],[str(_P37_FLAGS.index(f)) if f in _P37_FLAGS else f for f in c['missing_conditions']],c['excerpt']])
+        encoded.append({'id':row['id'],'needed':row['needed'],'owned':row['owned'],'owned_assumed':row['owned_assumed'],'missing':row['missing'],'candidates':cs,'searches':[[r['route'],r['hits'],r['attempts']] for r in row['searches']],'detail_attempts':[[d['status'],d['attempts']] for d in row['details']],**({'error_type':row['error_type']} if 'error_type' in row else {})})
+    scenario=dict(scenario)
+    scenario['selected']=[{**{k:v for k,v in z.items() if k not in ('shipping_group','free_threshold')},'assumptions':[str(_P37_FLAGS.index(f)) if f in _P37_FLAGS else f for f in z['assumptions']]} for z in scenario.get('selected',[])]
+    used={f for row in encoded for c in row['candidates'] for f in c[-2]}|{f for z in scenario['selected'] for f in z['assumptions']}
+    result={'candidate_columns':_P37_COLUMNS,'flag_codes':{str(i):f for i,f in enumerate(_P37_FLAGS) if str(i) in used},'items':encoded,'scenario':scenario,'omitted_alternates':0}
+    # Preserve at least one candidate per item and every selected candidate. Remove redundant alternatives before reducing excerpts.
+    for row in encoded:
+        for c in row['candidates']:c[-1]=c[-1][:230]
+    while _json_chars(result)>5100:
+        choices=[(row,c) for row in encoded if len(row['candidates'])>1 for c in reversed(row['candidates']) if c[0] not in selected]
+        if not choices:break
+        row,c=choices[0];row['candidates'].remove(c);result['omitted_alternates']+=1
+    if _json_chars(result)>5100:
+        for row in encoded:
+            row['searches']=[[x[0],x[1],','.join(x[2])] for x in row['searches']]
+            row['detail_attempts']=[[x[0],','.join(x[1])] for x in row['detail_attempts']]
+            for c in row['candidates']:c[-1]=c[-1][:130]
+    if _json_chars(result)>5100:
+        # Shorten titles/snippets only; never cut identity, cost or assumptions. Tell reviewer.
+        for row in encoded:
+            for c in row['candidates']:c[2]=c[2][:65];c[-1]=c[-1][:75]
+        result['excerpt_compacted']=True
+    if _json_chars(result)>5300:
+        # Status/counts remain; verbose diagnostic attempts omitted explicitly to protect source identities.
+        for row in encoded:
+            row['searches']=[[r[0],r[1]] for r in row['searches']]
+            row['detail_attempts']=[r[0] for r in row['detail_attempts']]
+        result['diagnostic_attempts_compacted']=True
+    if _json_chars(result)>5400:
+        for row in encoded:
+            for c in row['candidates']:c[2]=c[2][:48];c[-1]=c[-1][:50]
+        result['excerpt_compacted']=True
+    result['response_chars']=_json_chars(result)
+    return result
+
+def _plan_kr_purchase(request_json: str) -> dict:
+    """Domestic multi-item discovery and conditional cost scenarios, one call for up to 4 items. JSON STRING: {items:[{id,category,needed,owned,diameter_mm,length_mm,width_mm,bolt_head,inner_diameter_mm,outer_diameter_mm,bearing_width_mm,bearing_seal,voltage_v,rpm,rpm_min,rpm_max,public_part_number,public_model_confirmed,manufacturer,unit_price_max}],budget,shopping_scope}. Only public structured specs; no private text. owned optional (0 assumed), scope specialist/marketplace/mixed. Use exact model only if publicly confirmed by user. Uses existing enabled Tavily/Exa, targeted seller + comparison + alternative, max 3 detail pages per item (third only if needed), preserves source IDs and URLs. Results are candidate evidence and conditional scenarios, not actual checkout or guaranteed lowest price. Use verify_engineering purchase_plan only when exact verified terms exist. Never invent missing terms."""
+    start=time.monotonic(); execution_id=uuid.uuid4().hex[:16]
+    def finish(r):
+        r.update(execution_id=execution_id,elapsed_ms=round((time.monotonic()-start)*1000),retrieved_at_utc=datetime.now(timezone.utc).isoformat());return r
+    try:
+        if not isinstance(request_json,str) or len(request_json)>12000:raise ValueError('request size')
+        items,scope,budget=_p37_validate(json.loads(request_json))
+    except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):return finish({'status':'invalid_input','reason':'Use documented keys, 1..4 items, public structured specs only.'})
+    if os.getenv('FITCHECK_WEB_ENABLED')!='1':return finish({'status':'web_search_disabled'})
+    def run(x):
+        try:
+            r=_p37_worker(x,scope);r['unit_price_max']=x.get('unit_price_max');return r
+        except Exception as e:
+            # Do not expose secret request bodies or exception strings.
+            return {'id':x['id'],'needed':x['needed'],'owned':x['owned'],'owned_assumed':x['owned_assumed'],'missing':x['missing'],'candidates':[],'searches':[],'details':[],'error_type':type(e).__name__}
+    with ThreadPoolExecutor(max_workers=min(4,len(items))) as executor: rows=list(executor.map(run,items))
+    scenario=_p37_scenario(rows,budget)
+    return finish({'status':'batch_discovery_completed','scope':scope,'currency':'KRW','budget':budget,**_p37_compact(rows,scenario)})
+
+
+@mcp.tool(structured_output=False)
+def plan_kr_purchase(request_json: str) -> str:
+    """Domestic multi-item procurement: one call for up to 4 items, public structured specs only. request_json is a JSON STRING: {items:[{id,category,needed,owned,diameter_mm,length_mm,width_mm,pitch_mm,bolt_head,inner_diameter_mm,outer_diameter_mm,bearing_width_mm,bearing_seal,voltage_v,rpm,rpm_min,rpm_max,public_part_number,public_model_confirmed,manufacturer,unit_price_max}],budget,shopping_scope}. owned optional (0 assumed); shopping_scope specialist/marketplace/mixed. Public part numbers only, explicitly user-confirmed; no private identifiers. Returns a single compact JSON text: candidate_columns maps each candidate array, flag_codes maps numeric-string condition indexes; scenario contains documented/conditional or partial estimate, never actual checkout. Preserve source_id, URL, assumptions and missing fields. No arbitrary URLs or private data sent. Existing enabled Tavily/Exa only. Use original engineering and manufacturer tools for other checks."""
+    result=_plan_kr_purchase(request_json)
+    return json.dumps(result,ensure_ascii=False,separators=(',',':'),allow_nan=False)
+
+
 if __name__=='__main__':
     mcp.run(transport='streamable-http')
