@@ -887,7 +887,7 @@ def _p37_queries(x):
     if c=='nut' and d: return f'M{d:g} 육각너트 가격',f'M{d:g} 너트 낱개',f'M{d:g} 육각 너트 묶음'
     if c=='washer' and d:
         t=f' {w:g}mm 두께' if w else ''
-        return f'M{d:g} 평와셔{t}',f'M{d:g} 평와샤 {w:g}T' if w else f'M{d:g} 평와샤',f'내경 {d:g}mm 두께 {w:g}mm 와셔' if w else f'M{d:g} 와셔'
+        return f'M{d:g} 평와셔{t}',f'와셔 내경{d:g} 두께{w:g} 테프론 평와셔' if w else f'M{d:g} 평와샤',f'내경 {d:g}mm 두께 {w:g}mm 와셔' if w else f'M{d:g} 와셔'
     if c=='bearing':
         dims=tuple(x.get(k,0) for k in ('inner_diameter_mm','outer_diameter_mm','bearing_width_mm')); base=_BEARING_SIZE_MODELS.get(dims,''); seal=x.get('bearing_seal','unspecified')
         if model and not base: base=re.match(r'\d+',model)[0] if re.fullmatch(r'\d{3,5}-?2RS',model,re.I) else ''; seal='double_rubber' if base else seal
@@ -896,7 +896,7 @@ def _p37_queries(x):
         dim='x'.join(f'{v:g}' for v in dims) if all(dims) else ''
         term={'double_rubber':'양쪽 고무 씰','double_metal':'금속 실드','open':'개방형'}.get(seal,'')
         q=f'{base_model} {dim} 볼베어링 {term}'.strip(); alt=f'{base}DDU OR {base}LLU OR {base}-2RSH 베어링' if base and seal=='double_rubber' else q
-        return q+' 가격',q,alt
+        return q+' 가격',q+' 낱개 묶음 10개 20개',alt
     if model: return (f'{"" if brand=="unspecified" else brand} {model} 가격'.strip(),f'{model} 구매',f'{model} {KR_TERMS.get(c,c)}')
     q=KR_TERMS.get(c,c.replace('_',' ')); q+=''.join(f' {x[k]:g}{u}' for k,u in [('voltage_v','V'),('rpm','rpm'),('diameter_mm','mm'),('length_mm','mm'),('width_mm','mm')] if x.get(k))
     if x.get('rpm_min') and x.get('rpm_max'): q+=f' {x["rpm_min"]:g}~{x["rpm_max"]:g}rpm'
@@ -1004,7 +1004,7 @@ def _p37_terms(x,row,detail):
     brand=x.get('manufacturer','unspecified')
     if brand!='unspecified' and not re.search(re.escape(brand)+'|'+re.escape(KR_BRANDS.get(brand,brand)),title+' '+header,re.I): bound=False
     # Tier tables deliberately not inferred from unrelated rows. Explicit VAT-inclusive price only.
-    evidence={'spec':matched_line[:100]} if matched_line else {}; terms={'spec':match,'price':None,'pack':None,'min_packs':None,'min_units':None,'shipping':None,'stock':None,'free_threshold':None,'extra_shipping':None,'vat':None,'price_basis':None,'tiers':[],'shipping_group':None,'threshold_verified':False}
+    evidence={'spec':matched_line[:100]} if matched_line else {}; terms={'spec':match,'price':None,'pack':None,'min_packs':None,'min_units':None,'shipping':None,'stock':None,'free_threshold':None,'extra_shipping':None,'vat':None,'price_basis':None,'price_unit':None,'tiers':[],'shipping_group':None,'threshold_verified':False}
     def get(pattern, key, *, flags=re.I):
         ms=list(re.finditer(pattern,text,flags)); vals={m.group(1).replace(',','') for m in ms if 1<=len(m.group(1).replace(',',''))<=10}
         if len(vals)!=1:return None
@@ -1098,6 +1098,39 @@ def _p37_terms(x,row,detail):
         if terms['shipping'] is not None and re.search(r'배송비[^\n]{0,35}(?:VAT|부가세)\s*별도',text,re.I):
             terms['shipping']=float(Decimal(terms['shipping'])*Decimal('1.1'));evidence['shipping_vat']='배송비 VAT 별도; 10% 환산'
         if re.search(r'품절|재고\s*없음|out of stock',header,re.I): terms['stock']=0; evidence['stock']='out-of-stock wording present'
+    # Gmarket public option cards: exact row label + absolute price + delivery.
+    # Never use the page minimum price or an option surcharge as the full price.
+    if seller=='gmarket.co.kr' and x['category'] in ('bolt','nut','washer','bearing') and x.get('manufacturer','unspecified')=='unspecified':
+        option_rows=[]
+        for m in re.finditer(r'(?m)^\s*(?:[-*]\s*)?상품\s*(\d{1,3})\s+([^\n]{3,250})\n[ \t\n]*([\d,]+)\s*원[ \t]*\n[ \t\n]*(?:배송비\s*([\d,]+)\s*원|(무료배송))[ \t]*$',text):
+            label=m[2].strip(); q=re.findall(r'\(\s*(\d{1,6})\s*(?:개|EA|pcs)\s*\)',label,re.I)
+            if len(q)!=1 or _p37_match(x,label)!='title_match' or re.search(r'혼합|옵션별|[~～]|\+\s*\d[\d,]*\s*원',label):continue
+            pack=int(q[0]); price=int(m[3].replace(',','')); ship=int(m[4].replace(',','')) if m[4] else 0
+            if not (1<=pack<=100000 and price>0):continue
+            order=(max(1,x.get('missing',x.get('needed',1)))+pack-1)//pack
+            option_rows.append((price*order+ship,price,ship,pack,m[1],label,m[0]))
+        if option_rows:
+            _,price,ship,pack,number,label,excerpt=min(option_rows,key=lambda r:r[:4])
+            bound=True;spec_ok=True;match='title_match';option_widget=True
+            terms.update(spec=match,price=price,vat='unknown',price_basis='exact_option_absolute_price',price_unit='pack',pack=pack,min_packs=None,min_units=None,shipping=ship,stock=None,free_threshold=None,extra_shipping=None,tiers=[],shipping_group=None,threshold_verified=False)
+            evidence={'spec':f'상품 {number} {label}','price':f'{price}원/선택 상품 {pack}개','pack':f'{pack}개입(옵션 행)','shipping':f'표시 배송비 {ship}원'}
+    # v0.3.8: a displayed price is not necessarily a price per unit of goods.
+    # Pack count of one makes the price bases numerically equivalent. A price table
+    # explicitly labeled in pieces provides a per-piece rate. Otherwise use a unit
+    # only when explicit wording occurs in price context; mixed signals stay unknown.
+    if bound and terms['price'] is not None:
+        # Bind explicit price-unit wording to the same monetary amount, not unrelated recommendations.
+        valid_amounts={Decimal(str(terms['price']))}
+        if terms['vat']=='calculated_10pct': valid_amounts.add(Decimal(str(terms['price']))/Decimal('1.1'))
+        price_context='\n'.join(line for line in header.splitlines() if re.search(r'판매가|단가|상품\s*가격|판매\s*가격|개당|팩당|묶음당|원\s*/\s*(?:개|EA|팩|묶음)',line,re.I) and not re.search(r'배송비|택배비|무료배송|shipping',line,re.I) and any(Decimal(v.replace(',','')) in valid_amounts for v in re.findall(r'([\d,]+(?:\.\d+)?)\s*원',line)))
+        per_unit=bool(re.search(r'(?<!\d)(?:1\s*개\s*당|개\s*당|낱개\s*당|1\s*EA\s*당|원\s*/\s*(?:개|EA|pcs)\b|per\s+(?:piece|unit))',price_context,re.I))
+        per_pack=bool(re.search(r'(?:팩|묶음|포장)\s*당|원\s*/\s*(?:팩|묶음)|per\s+pack',price_context,re.I))
+        if terms['price_unit']=='pack': pass
+        elif terms['pack']==1: terms['price_unit']='piece_or_single_pack'
+        elif terms['tiers'] and terms['pack'] in (None,1): terms['price_unit']='piece'
+        elif per_unit and not per_pack: terms['price_unit']='piece'
+        elif per_pack and not per_unit: terms['price_unit']='pack'
+        if terms['price_unit']: evidence['price_unit']=terms['price_unit']
     # Disallow automatic confirmed plan when price scope/tiers/shipping terms are ambiguous.
     flags=[]
     if not spec_ok or not bound: flags.append('option_or_spec_unconfirmed')
@@ -1107,6 +1140,7 @@ def _p37_terms(x,row,detail):
     if x['category'] not in ('bolt','nut','washer','bearing'): flags.append('technical_rating_review')
     if detail.get('truncated'): flags.append('source_truncated')
     if terms['price'] is None: flags.append('price_unconfirmed')
+    if terms['price'] is not None and terms['price_unit'] is None: flags.append('price_unit_unconfirmed')
     if not terms['pack']: flags.append('pack_unconfirmed')
     if not terms['min_packs']: flags.append('moq_unconfirmed')
     if terms['stock'] is None: flags.append('stock_unconfirmed')
@@ -1119,10 +1153,10 @@ def _p37_terms(x,row,detail):
     # Shipping aggregation, threshold basis and tax cannot be inferred from generic labels.
     if terms['shipping'] is not None and not re.search(r'(?:배송비|유료배송)[^\n]{0,100}(?:VAT|부가세)\s*포함',text,re.I): flags.append('shipping_vat_unconfirmed')
     if terms['free_threshold'] is not None and not terms['threshold_verified']: flags.append('free_shipping_scope_unconfirmed')
-    if terms['pack'] and terms['pack']>1 and not re.search(r'(?:팩|묶음|포장)\s*(?:당|가격|단가)|(?:판매가|단가)[^\n]{0,70}(?:팩|묶음)\s*당',text,re.I): flags.append('pack_price_basis_unconfirmed')
+    if terms['pack'] and terms['pack']>1 and terms['price_unit'] is None: flags.append('pack_price_basis_unconfirmed')
     # An automatic parser cannot independently attest live availability or option identity.
     # Explicit text qualifies a review scenario only, not authenticated checkout.
-    excerpt=' | '.join(str(evidence[k]) for k in ('spec','price','net','listed','tiers','shipping','stock','pack','moq','moq_units','free_threshold','extra_shipping','shipping_vat','group') if k in evidence)[:400]
+    excerpt=' | '.join(str(evidence[k]) for k in ('spec','price','net','listed','tiers','shipping','stock','price_unit','pack','moq','moq_units','free_threshold','extra_shipping','shipping_vat','group') if k in evidence)[:400]
     return terms,flags,excerpt
 
 def _p37_worker(x,scope):
@@ -1157,7 +1191,7 @@ def _p37_worker(x,scope):
     spare=next((z for z in ranked if z not in chosen and z[0]>=3),None)
     if spare:chosen.append(spare)
     for index,(score,r) in enumerate(chosen):
-        if index>=2 and any(c['terms'].get('price') is not None and 'option_or_spec_unconfirmed' not in c['missing_conditions'] for c in out['candidates']):break
+        if index>=2 and any(c['terms'].get('price') is not None and c['terms'].get('price_unit') and c['terms'].get('stock') != 0 and 'option_or_spec_unconfirmed' not in c['missing_conditions'] and (x.get('plan_budget') is None or c['terms']['price'] * (x['missing'] if c['terms']['price_unit']=='piece' else ((x['missing']+(c['terms'].get('pack') or 1)-1)//(c['terms'].get('pack') or 1))) <= x['plan_budget']) for c in out['candidates']):break
         sid=_remember_source(r['url'],r['title']); detail={}
         if sid and score>=1:
             try:detail=_read_source_evidence(sid,purpose='commerce')
@@ -1178,10 +1212,14 @@ def _p37_scenario(items,budget):
         for c in item['candidates']:
             t=c['terms']; n=item['missing']; price=t.get('price')
             if price is None or t['spec'] not in ('title_match','text_match') or 'option_or_spec_unconfirmed' in c['missing_conditions'] or t.get('stock')==0:continue
+            # Never multiply a listing with an unknown price basis. Preserve it in candidates.
+            price_unit=t.get('price_unit')
+            if price_unit not in ('piece','pack','piece_or_single_pack') or (price_unit=='pack' and not t.get('pack')):continue
             pack=t.get('pack') or 1; moq=t.get('min_packs') or (max(1,(t['min_units']+pack-1)//pack) if t.get('min_units') is not None else 1)
             if pack<1 or moq<1:continue
             base=max(moq,(n+pack-1)//pack)
-            tiers=t.get('tiers') or [[1,None,price]]
+            if t.get('tiers') and pack!=1:continue  # piece-based bands must not be used as pack bands
+            tiers=t.get('tiers') or [[1,None,price*pack if price_unit=='piece' else price]]
             quantities={base}|{lo for lo,hi,pr in tiers if lo>base}
             if t.get('threshold_verified') and t.get('free_threshold') and t.get('shipping') is not None and t.get('vat')=='included':
                 for lo,hi,pr in tiers:
@@ -1193,9 +1231,9 @@ def _p37_scenario(items,budget):
                 band=next((r for r in tiers if r[0]<=count and (r[1] is None or count<=r[1])),None)
                 if not band:continue
                 assumptions=list(c['missing_conditions'])
-                if t.get('pack') is None:assumptions.append('assume_display_price_per_one_unit')
+                if t.get('pack') is None:assumptions.append('assume_single_unit_pack_for_explicit_piece_price')
                 if t.get('min_packs') is None and t.get('min_units') is None:assumptions.append('assume_no_additional_moq')
-                if 'pack_price_basis_unconfirmed' in assumptions:assumptions.append('assume_display_price_per_pack')
+                if 'pack_price_basis_unconfirmed' in assumptions and price_unit in ('piece','pack'):assumptions.remove('pack_price_basis_unconfirmed')
                 per=Decimal(str(band[2]))
                 if t.get('vat')=='unknown': per*=Decimal('1.1'); assumptions.append('assume_display_price_excludes_10pct_vat')
                 if item.get('unit_price_max') is not None and per/pack>Decimal(str(item['unit_price_max'])):continue
@@ -1206,8 +1244,9 @@ def _p37_scenario(items,budget):
     if not choices:
         if not unresolved:return {'status':'no_purchase_required','selected':[],'unresolved_items':[],'item_subtotal':'0','total':'0','confirmed_total':'0'}
         return {'status':'no_priced_scenario','unresolved_items':unresolved,'total':None,'confirmed_total':None}
-    best_any=None;best_exact=None
-    def key(z):return (z[1],z[0],sum(c['units'] for c in z[2]))
+    best_any=None;best_exact=None;best_goods=None;shipping_incomplete=False
+    def key(z):return (z[0],z[1],sum(c['units'] for c in z[2]))
+    def goods_key(z):return (z[3],z[1],sum(c['units'] for c in z[2]))
     for combo in itertools.product(*choices):
         sub=sum(Decimal(z['subtotal']) for z in combo); ship=None
         if all(z['shipping'] is not None for z in combo):
@@ -1224,15 +1263,20 @@ def _p37_scenario(items,budget):
                     ship+=sum(Decimal(0) if z['free_threshold'] is not None and Decimal(z['subtotal'])>=Decimal(str(z['free_threshold'])) else Decimal(str(z['shipping'])) for z in zz)
         total=sub+ship if ship is not None and not unresolved else None
         z=(sub+ship if ship is not None else sub,ship is None,list(combo),sub,ship,total)
+        shipping_incomplete=shipping_incomplete or ship is None
         if best_any is None or key(z)<key(best_any):best_any=z
+        if best_goods is None or goods_key(z)<goods_key(best_goods):best_goods=z
         if total is not None and all(not c['assumptions'] for c in z[2]) and (best_exact is None or key(z)<key(best_exact)):best_exact=z
     # Prefer documented quote over a less expensive but unverified estimate.
-    _,_,selected,sub,ship,total=best_exact or best_any
-    return {'status':'documented_quote_candidate' if best_exact else 'conditional_partial' if unresolved or total is None else 'conditional_complete','selected':selected,'unresolved_items':unresolved,'item_subtotal':str(sub),'shipping_estimate':str(ship) if ship is not None else None,'total':str(total) if total is not None else None,'budget_margin':str(Decimal(str(budget))-total) if total is not None and budget is not None else None,'confirmed_total':None,'warning':'Estimate pending Opus review. Combined/free shipping only with explicit matching policy. Otherwise separate fees. Unknown costs not zero; not a market-wide optimum.'}
+    # If alternative shipping is unknown, choose by goods subtotal only; do not
+    # advertise a delivered optimum. Keep a fully documented quote if available.
+    chosen=best_exact or (best_goods if shipping_incomplete else best_any)
+    _,_,selected,sub,ship,total=chosen
+    return {'status':'documented_quote_candidate' if best_exact else 'conditional_partial' if unresolved or total is None else 'conditional_complete','selected':selected,'unresolved_items':unresolved,'item_subtotal':str(sub),'shipping_estimate':str(ship) if ship is not None else None,'total':str(total) if total is not None else None,'budget_margin':str(Decimal(str(budget))-total) if total is not None and budget is not None else None,'confirmed_total':None,'shipping_comparison_incomplete':shipping_incomplete,'selection_basis':'documented_quote' if best_exact else 'goods_subtotal_only' if shipping_incomplete else 'estimated_delivered_cost','warning':'Estimate pending Opus review. Unknown unit prices excluded from calculations; displayed prices retained as references. Unknown alternative shipping prevents delivered-price ranking. Not a market-wide optimum.'}
 
 # Compact column encoding prevents platform response truncation from dropping URLs and IDs.
-_P37_COLUMNS=['source_id','url','title','seller','retrieval_status','provider','retrieved_at_utc','spec_hint','displayed_or_vat_price','vat','price_basis','pack_size','min_packs','min_units','stock_units','shipping','regional_extra','free_threshold','tiers','shipping_group','threshold_verified','missing_conditions','normalized_excerpt']
-_P37_FLAGS=['option_or_spec_unconfirmed','marketplace_seller_option_checkout_unconfirmed','source_truncated','price_unconfirmed','pack_unconfirmed','moq_unconfirmed','stock_unconfirmed','shipping_unconfirmed','regional_shipping_unconfirmed','tier_price_unconfirmed','tier_pack_assumed_one','vat_rounding_unconfirmed','vat_unconfirmed','shipping_vat_unconfirmed','free_shipping_scope_unconfirmed','pack_price_basis_unconfirmed','assume_display_price_per_one_unit','assume_no_additional_moq','assume_display_price_per_pack','assume_display_price_excludes_10pct_vat','option_widget_review','thread_pitch_review','technical_rating_review']
+_P37_COLUMNS=['source_id','url','title','seller','retrieval_status','provider','retrieved_at_utc','spec_hint','displayed_or_vat_price','vat','price_basis','price_unit','pack_size','min_packs','min_units','stock_units','shipping','regional_extra','free_threshold','tiers','shipping_group','threshold_verified','missing_conditions','normalized_excerpt']
+_P37_FLAGS=['option_or_spec_unconfirmed','marketplace_seller_option_checkout_unconfirmed','source_truncated','price_unconfirmed','pack_unconfirmed','moq_unconfirmed','stock_unconfirmed','shipping_unconfirmed','regional_shipping_unconfirmed','tier_price_unconfirmed','tier_pack_assumed_one','vat_rounding_unconfirmed','vat_unconfirmed','shipping_vat_unconfirmed','free_shipping_scope_unconfirmed','pack_price_basis_unconfirmed','assume_display_price_per_one_unit','assume_no_additional_moq','assume_display_price_per_pack','assume_display_price_excludes_10pct_vat','option_widget_review','thread_pitch_review','technical_rating_review','price_unit_unconfirmed','assume_single_unit_pack_for_explicit_piece_price']
 
 def _p37_compact(rows,scenario):
     selected={r['source_id'] for r in scenario.get('selected',[])}
@@ -1240,7 +1284,7 @@ def _p37_compact(rows,scenario):
     for row in rows:
         cs=[]
         for c in row['candidates']:
-            t=c['terms']; cs.append([c['source_id'],c['url'],c['title'],c['seller'],c['status'],c['provider'],c['retrieved_at_utc'],t['spec'],t['price'],t['vat'],t['price_basis'],t['pack'],t['min_packs'],t['min_units'],t['stock'],t['shipping'],t['extra_shipping'],t['free_threshold'],t['tiers'],t['shipping_group'],t['threshold_verified'],[str(_P37_FLAGS.index(f)) if f in _P37_FLAGS else f for f in c['missing_conditions']],c['excerpt']])
+            t=c['terms']; cs.append([c['source_id'],c['url'],c['title'],c['seller'],c['status'],c['provider'],c['retrieved_at_utc'],t['spec'],t['price'],t['vat'],t['price_basis'],t['price_unit'],t['pack'],t['min_packs'],t['min_units'],t['stock'],t['shipping'],t['extra_shipping'],t['free_threshold'],t['tiers'],t['shipping_group'],t['threshold_verified'],[str(_P37_FLAGS.index(f)) if f in _P37_FLAGS else f for f in c['missing_conditions']],c['excerpt']])
         encoded.append({'id':row['id'],'needed':row['needed'],'owned':row['owned'],'owned_assumed':row['owned_assumed'],'missing':row['missing'],'candidates':cs,'searches':[[r['route'],r['hits'],r['attempts']] for r in row['searches']],'detail_attempts':[[d['status'],d['attempts']] for d in row['details']],**({'error_type':row['error_type']} if 'error_type' in row else {})})
     scenario=dict(scenario)
     scenario['selected']=[{**{k:v for k,v in z.items() if k not in ('shipping_group','free_threshold')},'assumptions':[str(_P37_FLAGS.index(f)) if f in _P37_FLAGS else f for f in z['assumptions']]} for z in scenario.get('selected',[])]
@@ -1288,7 +1332,7 @@ def _plan_kr_purchase(request_json: str) -> dict:
     if os.getenv('FITCHECK_WEB_ENABLED')!='1':return finish({'status':'web_search_disabled'})
     def run(x):
         try:
-            r=_p37_worker(x,scope);r['unit_price_max']=x.get('unit_price_max');return r
+            r=_p37_worker(dict(x,plan_budget=budget),scope);r['unit_price_max']=x.get('unit_price_max');return r
         except Exception as e:
             # Do not expose secret request bodies or exception strings.
             return {'id':x['id'],'needed':x['needed'],'owned':x['owned'],'owned_assumed':x['owned_assumed'],'missing':x['missing'],'candidates':[],'searches':[],'details':[],'error_type':type(e).__name__}
